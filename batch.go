@@ -3,6 +3,7 @@ package iterpipe
 import (
 	"context"
 	"iter"
+	"slices"
 	"sync"
 	"time"
 )
@@ -15,6 +16,12 @@ import (
 // limit. When seq ends, the remaining items are delivered as a last, possibly
 // smaller batch. Batches are never empty, and each has a slice of its own that
 // the consumer may keep.
+//
+// The slice is new, but the items in it are those of the source. They wait in the
+// batch while the source already works on the next ones, so they must stay valid
+// after yield has returned. A source that reuses its memory has to yield copies.
+// If it reads lines with a [bufio.Scanner], for example, it must not yield the
+// result of Bytes, but that of Text or of [bytes.Clone].
 //
 // While the consumer works on a batch, the stage collects the next one, and stops
 // asking the source for more once that is full. If the consumer takes longer
@@ -45,13 +52,14 @@ func Batch[T any](
 	}
 	return concurrent(ctx, func(ctx context.Context, g *group) func() (pair[[]T], bool) {
 		b := &batcher[T]{
+			group:   g,
 			size:    size,
 			timeout: timeout,
 			out:     make(chan pair[[]T]),
 			timer:   time.NewTimer(time.Hour), // add sets the real duration
 		}
 		b.timer.Stop()
-		g.goSource(func() { b.fill(ctx, seq) })
+		g.goSource(func() { b.fill(seq) }, func() { close(b.out) })
 		return func() (pair[[]T], bool) { return b.next(ctx) }
 	})
 }
@@ -63,41 +71,48 @@ func Batch[T any](
 // is due before it is full is fetched by the consumer, because the goroutine of
 // the source may be blocked in the source at that time.
 type batcher[T any] struct {
+	group   *group
 	size    int
 	timeout time.Duration
 	out     chan pair[[]T]
 	timer   *time.Timer // runs while there is an incomplete batch
+	pending []pair[[]T] // what is waiting for the consumer, in this order
 
 	mu    sync.Mutex
 	items []T // the current batch
 	last  int // the length of the batch before it
 }
 
-// fill ranges over the source and collects its items.
-func (b *batcher[T]) fill(ctx context.Context, seq iter.Seq2[T, error]) {
-	defer close(b.out)
-	for item, err := range seq {
-		if ctx.Err() != nil {
-			return
-		}
+// fill collects the items of the source until that ends.
+func (b *batcher[T]) fill(seq iter.Seq2[T, error]) {
+	consume(b.group, seq, b.handOver, func(item T, err error) {
 		if err != nil {
-			if !b.flush(ctx) || !send(ctx, b.out, pair[[]T]{err: err}) {
-				return
-			}
-			continue
+			b.complete()
+			b.pending = append(b.pending, pair[[]T]{err: err})
+		} else if full := b.add(item); full {
+			b.complete()
 		}
-		if full := b.add(item); full && !b.flush(ctx) {
-			return
-		}
-	}
-	b.flush(ctx)
+	})
+	b.complete()
+	b.handOver()
 }
 
-// flush hands over the current batch, unless it is empty. It reports false if ctx
-// is done.
-func (b *batcher[T]) flush(ctx context.Context) bool {
-	items := b.take()
-	return len(items) == 0 || send(ctx, b.out, pair[[]T]{value: items})
+// complete ends the current batch, unless it is empty.
+func (b *batcher[T]) complete() {
+	if items := b.take(); len(items) > 0 {
+		b.pending = append(b.pending, pair[[]T]{value: items})
+	}
+}
+
+// handOver waits until the consumer has taken all that is pending.
+func (b *batcher[T]) handOver() bool {
+	for len(b.pending) > 0 {
+		if !send(b.group, b.out, b.pending[0]) {
+			return false
+		}
+		b.pending = slices.Delete(b.pending, 0, 1)
+	}
+	return true
 }
 
 // next waits for the next batch or error.

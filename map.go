@@ -61,12 +61,18 @@ func WithBuffer(n int) MapOption {
 // holds more pairs than workers and buffer together, no matter how slow the
 // consumer is.
 //
+// Items wait for a worker, and are used by it, while the source already works on
+// the next ones. So they must stay valid after yield has returned. A source that
+// reuses its memory has to yield copies. If it reads lines with a [bufio.Scanner],
+// for example, it must not yield the result of Bytes, but that of Text or of
+// [bytes.Clone].
+//
 // fn must be safe for concurrent use. Its context is derived from ctx and is
 // canceled when the loop ends, for whatever reason. The loop waits for the calls
-// in progress, so fn should return when its context is done. Results that the
-// consumer has not received by then are dropped. fn should therefore return
-// plain data, and nothing that has to be closed or that depends on its context,
-// such as a [net/http.Response].
+// in progress without a time limit, so fn has to return when its context is done.
+// Results that the consumer has not received by then are dropped. fn should
+// therefore return plain data, and nothing that has to be closed or that depends
+// on its context, such as a [net/http.Response].
 //
 // The package documentation describes what happens when ctx is done and when the
 // consumer leaves the loop.
@@ -111,7 +117,7 @@ func MapConcurrent[In, Out any](
 			queue:     make(chan *task[In, Out], limit),
 		}
 		g.goWorker(func() { m.work(ctx, 1) })
-		g.goSource(func() { m.feed(ctx, seq) })
+		g.goSource(func() { consume(g, seq, m.ready, m.take) }, m.finish)
 		return func() (pair[Out], bool) { return m.next(ctx) }
 	})
 }
@@ -126,9 +132,10 @@ type mapper[In, Out any] struct {
 	// source produces the pair, and gives it back when the result goes to the
 	// consumer. The other two channels have the same capacity, so sending a task
 	// to them never blocks.
-	room  chan struct{}
-	jobs  chan *task[In, Out] // tasks for the workers
-	queue chan *task[In, Out] // tasks in the order of delivery
+	room     chan struct{}
+	reserved bool                // there is a place for the next task already
+	jobs     chan *task[In, Out] // tasks for the workers
+	queue    chan *task[In, Out] // tasks in the order of delivery
 }
 
 // task is a pair of the source on its way to the consumer.
@@ -138,36 +145,39 @@ type task[In, Out any] struct {
 	done chan struct{} // closed when out is final
 }
 
-// feed ranges over the source and hands out its pairs. Where a task enters the
-// queue makes the difference between the modes: here in ordered mode, in the
-// order of the source, and otherwise in work, when it is done.
-func (m *mapper[In, Out]) feed(ctx context.Context, seq iter.Seq2[In, error]) {
-	defer func() {
-		close(m.jobs)
-		m.group.workers.Wait()
-		close(m.queue)
-	}()
-	if !send(ctx, m.room, struct{}{}) {
-		return
+// ready waits for room for the next task.
+func (m *mapper[In, Out]) ready() bool {
+	if !m.reserved {
+		m.reserved = send(m.group, m.room, struct{}{})
 	}
-	for in, err := range seq {
-		t := &task[In, Out]{in: in, done: make(chan struct{})}
-		switch {
-		case err != nil:
-			t.out.err = err
-			close(t.done)
-			m.queue <- t
-		case m.ordered:
-			m.queue <- t
-			m.jobs <- t
-		default:
-			m.jobs <- t
-		}
-		// Wait for room now, before the source works on the next pair.
-		if !send(ctx, m.room, struct{}{}) {
-			return
-		}
+	return m.reserved
+}
+
+// take turns a pair of the source into a task. Where a task enters the queue makes
+// the difference between the modes: here in ordered mode, in the order of the
+// source, and otherwise in work, when it is done.
+func (m *mapper[In, Out]) take(in In, err error) {
+	m.reserved = false
+	t := &task[In, Out]{in: in, done: make(chan struct{})}
+	switch {
+	case err != nil:
+		t.out.err = err
+		close(t.done)
+		m.queue <- t
+	case m.ordered:
+		m.queue <- t
+		m.jobs <- t
+	default:
+		m.jobs <- t
 	}
+}
+
+// finish follows the last pair, or the panic of the source. It lets the workers
+// complete the remaining tasks, and then marks the end of the queue.
+func (m *mapper[In, Out]) finish() {
+	close(m.jobs)
+	m.group.workers.Wait()
+	close(m.queue)
 }
 
 // work is the n-th worker. It starts the next one when it gets its first task,

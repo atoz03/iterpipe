@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -225,4 +227,94 @@ func TestPaginateInterruptedFetch(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A fetch may also return without an error although ctx has interrupted it. What
+// it returns must not pass for a page, and least of all for the last one.
+func TestPaginateInterruptedFetchHidesError(t *testing.T) {
+	shutdown := errors.New("shutdown")
+	for _, tc := range []struct {
+		name string
+		page page
+	}{
+		{"empty last page", page{}},
+		{"last page", page{items: []int{2, 3}}},
+		{"empty page", page{next: "c"}},
+		{"page", page{items: []int{2, 3}, next: "c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			a := &api{pages: map[string]page{"": {items: []int{1}, next: "b"}, "b": tc.page}}
+			fetch := func(ctx context.Context, cursor string) ([]int, string, error) {
+				if cursor == "b" {
+					cancel(shutdown)
+					<-ctx.Done()
+				}
+				return a.fetch(ctx, cursor)
+			}
+			items, err := iterpipe.Collect(iterpipe.Paginate(ctx, "", fetch))
+			expect(t, "items", items, []int{1})
+			expect(t, "cursors", a.fetched, []string{"", "b"})
+			for _, want := range []error{context.Canceled, shutdown} {
+				if !errors.Is(err, want) {
+					t.Errorf("got error %v, want one that matches %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// fuse is a context that is canceled right after somebody has looked at it for the
+// n-th time and has found that it is not done.
+type fuse struct {
+	context.Context
+	cancel context.CancelFunc
+	looks  atomic.Int64 // number of looks that are left
+}
+
+func newFuse(ctx context.Context, n int) *fuse {
+	f := new(fuse)
+	f.Context, f.cancel = context.WithCancel(ctx)
+	f.looks.Store(int64(n))
+	return f
+}
+
+func (f *fuse) Err() error {
+	err := f.Context.Err()
+	if f.looks.Add(-1) == 0 {
+		f.cancel()
+	}
+	return err
+}
+
+// There must not be a moment at which a cancel passes for the end of the pages. A
+// stage with another context could not tell the difference.
+func TestPaginateCanceledAtAnyMoment(t *testing.T) {
+	pages := map[string]page{"": {items: []int{1, 2}, next: "b"}, "b": {next: "c"}, "c": {items: []int{3, 4}}}
+	for _, tc := range []struct {
+		name  string
+		apply func(iter.Seq2[int, error]) iter.Seq2[int, error]
+	}{
+		{"loop", func(src iter.Seq2[int, error]) iter.Seq2[int, error] { return src }},
+		{"stage", func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+			return iterpipe.MapConcurrent(t.Context(), src, identity)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for n, done := 1, false; !done; n++ {
+				ctx := newFuse(t.Context(), n)
+				a := &api{pages: pages}
+				items, err := iterpipe.Collect(tc.apply(iterpipe.Paginate(ctx, "", a.fetch)))
+				switch {
+				case err == nil:
+					expect(t, fmt.Sprintf("items without an error, canceled after look %d", n), items, []int{1, 2, 3, 4})
+				case !errors.Is(err, context.Canceled):
+					t.Errorf("canceled after look %d: unexpected error %v", n, err)
+				}
+				done = ctx.looks.Load() > 0 // The iteration was over before that.
+				ctx.cancel()
+			}
+		})
+	}
 }

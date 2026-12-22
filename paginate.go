@@ -22,8 +22,14 @@ import (
 //
 // If fetch fails, the sequence yields the error and ends, and items that were
 // returned with the error are ignored. If ctx is done, the sequence ends as
-// described in the package documentation. fetch receives ctx and should return
-// when it is done.
+// described in the package documentation. A page that fetch returns after that is
+// dropped, because fetch may have been interrupted without saying so.
+//
+// The context of fetch is ctx, or derived from it if the items go to another
+// stage. In that case it is also canceled when the loop over that stage ends, and
+// at the end of the sequence. fetch has to return when its context is done. The
+// items should be plain data: they must not depend on that context, or on memory
+// that fetch uses again for the next page.
 func Paginate[T any, C comparable](
 	ctx context.Context,
 	start C,
@@ -40,19 +46,40 @@ func Paginate[T any, C comparable](
 			none T
 			end  C
 		)
+		fetchCtx := ctx
+		if g := consumerOf(yield); g != nil {
+			var cancel context.CancelFunc
+			fetchCtx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			defer g.link(&upstream{end: cancel})()
+		}
 		cursor := start
 		for {
-			if err := contextError(ctx); err != nil {
-				yield(none, err)
+			// Look at fetchCtx first. If that is done, and ctx is not, then the
+			// consumer has ended the iteration, and there is nothing to report. The
+			// other way round, ctx could end between the two.
+			if fetchCtx.Err() != nil {
+				if err := contextError(ctx); err != nil {
+					yield(none, err)
+				}
 				return
 			}
-			items, next, err := fetch(ctx, cursor)
-			if err != nil {
-				// A fetch that ctx has interrupted may return any error. Make
-				// sure that it can be recognized.
-				if ctxErr := contextError(ctx); ctxErr != nil && !errors.Is(err, ctxErr) {
+			items, next, err := fetch(fetchCtx, cursor)
+			if fetchCtx.Err() != nil {
+				ctxErr := contextError(ctx)
+				if ctxErr == nil {
+					return
+				}
+				// A fetch that ctx has interrupted may return any error. It may
+				// also return an empty page without an error, which must not pass
+				// for the last one. Make sure that the reason can be recognized.
+				if err == nil {
+					err = ctxErr
+				} else if !errors.Is(err, ctxErr) {
 					err = fmt.Errorf("%w: %w", ctxErr, err)
 				}
+			}
+			if err != nil {
 				yield(none, err)
 				return
 			}

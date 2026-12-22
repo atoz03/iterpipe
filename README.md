@@ -162,20 +162,71 @@ Skip only errors that you know to concern a single item, as in this example. Any
 
 **A sequence without an error is complete.** When the context is done, `Paginate`, `MapConcurrent` and `Batch` yield no more items. If anything is missing, the last pair is an error that matches both `ctx.Err()` and `context.Cause(ctx)`.
 
-**No goroutine outlives the loop.** This holds for every way out: the last pair, `break`, `return`, a panic, or a canceled context. The stage cancels the context of the `fn` calls in progress, stops the source, and waits for both.
+**No goroutine outlives the loop.** This holds for every way out: the last pair, `break`, `return`, a panic, or a canceled context. The stages cancel the contexts of the `fn` and `fetch` calls in progress, stop their sources, and wait until all of them have returned, however long their cleanup takes. So the code after the loop can release what the pipeline has used. If the context is canceled, you get the error at once, and the loop does its waiting when it ends.
 
-There is one exception. A source can only be stopped when it yields, so a source that is blocked cannot be interrupted from outside. Waiting for it could turn a `break` into a hang. The stage therefore gives it one second, and then leaves it to end on its own. If a source can block, let it watch the context of the pipeline, and `defer cancel()` as in the quick start. Then it ends as soon as you return.
+There is one exception: a source of your own that is busy or blocked when you leave the loop without canceling the context. See [Sources of your own](#sources-of-your-own).
 
 **Memory is bounded.** `MapConcurrent` never holds more pairs than workers and buffer together. `Batch` never reads more than one batch ahead. A slow consumer slows down the source.
 
-**Panics reach the consumer.** A panic in the source or in `fn` is raised again in the goroutine that runs the loop. A `recover` there works, as in an HTTP handler, and one bad item doesn't bring down the server. The value is an error with the original stack trace. Only a source that was left behind, as described above, has no loop anymore. If it panics, the program crashes.
+**Panics reach the consumer.** A panic in the source or in `fn` is raised again in the goroutine that runs the loop. A `recover` there works, as in an HTTP handler, and one bad item doesn't bring down the server. The value is an error with the original stack trace.
 
 In return, the stages expect this from your code:
 
 - `fn` is safe for concurrent use.
-- `fn`, `fetch` and sources return when their context is done.
+- `fn` and `fetch` return when their context is done. The loop waits for them without a time limit, because it cannot tell whether a call ignores its context or is cleaning up.
+- `fn` and `fetch` return plain data. Results that are still in the buffer when the loop ends early are dropped, so nothing would close them. And their context is canceled when the loop ends, if not before.
 - The source of `MapConcurrent` and `Batch` runs in its own goroutine. Don't share variables between it and the body of the loop without synchronization.
-- `fn` returns plain data. Results that are still in the buffer when the loop ends early are dropped, so nothing would close them.
+
+### Sources of your own
+
+Any `iter.Seq2[T, error]` can be the source of a stage if it sticks to three rules:
+
+1. **It returns when `yield` reports `false`.**
+2. **It returns when the context is done, even if it is blocked.** That is the context that the stages after it use. The loop waits for the source without a time limit, so a source that ignores the context holds up the end of the loop.
+3. **Its items stay valid after `yield` has returned.** The stages read ahead: they queue and collect items while the source already works on the next ones. A source that reuses its memory has to yield copies.
+
+This source reads lines from a connection. Reading doesn't take a context, and the slice that `Bytes` returns is only valid until the next call of `Scan`:
+
+```go
+func lines(ctx context.Context, conn net.Conn) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		// Let the end of the context interrupt a read that is blocked.
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer stop()
+
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			if !yield(bytes.Clone(scanner.Bytes()), nil) {
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			yield(nil, err)
+		}
+	}
+}
+```
+
+If nothing can interrupt a call, make it in a goroutine of your own, and wait for its result or for `ctx.Done()`. That goroutine is then yours to look after.
+
+**Cancel the context before you leave the loop.** A `break` or `return` doesn't end the context. The stages of iterpipe tell each other when the loop ends, but a source of your own only finds out when it yields the next time. If it is busy or blocked, and the context is not done, the stage after it waits for one second and then leaves it behind. Waiting longer could be a deadlock, because the source may need the very `cancel` that is deferred until after the loop. This also applies to a step of your own between two stages, such as a filter. The stages before it only find out through it, and are left behind together with it.
+
+What is left behind goes on until it yields or its context is done. Until then it may overlap with the code after the loop, and if it panics, the program crashes. A `cancel` in the loop rules this out:
+
+```go
+ctx, cancel := context.WithCancel(ctx)
+defer cancel()
+
+for batch, err := range iterpipe.Batch(ctx, lines(ctx, conn), 100, time.Second) {
+	if err != nil {
+		cancel() // now the loop waits for lines, however long that takes
+		return err
+	}
+	// ...
+}
+```
+
+`Collect` leaves the loop at the first error, too. `iterpipe.Collect(iterpipe.TapError(seq, func(error) { cancel() }))` cancels the context before that.
 
 ## Development
 

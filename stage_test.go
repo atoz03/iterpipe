@@ -26,25 +26,27 @@ import (
 // the source becomes an item of the result, at the latest after 100ms.
 type stage func(context.Context, iter.Seq2[int, error]) iter.Seq2[int, error]
 
+var stages = []struct {
+	name  string
+	apply stage
+}{
+	{"MapConcurrent/ordered", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return iterpipe.MapConcurrent(ctx, src, identity, iterpipe.WithWorkers(2))
+	}},
+	{"MapConcurrent/unordered", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return iterpipe.MapConcurrent(ctx, src, identity, iterpipe.WithWorkers(1), iterpipe.WithOrdered(false))
+	}},
+	{"Batch/size", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return firsts(iterpipe.Batch(ctx, src, 1, 0))
+	}},
+	{"Batch/timeout", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return firsts(iterpipe.Batch(ctx, src, 1000, 100*time.Millisecond))
+	}},
+}
+
 func forEachStage(t *testing.T, test func(t *testing.T, apply stage)) {
 	t.Helper()
-	for _, s := range []struct {
-		name  string
-		apply stage
-	}{
-		{"MapConcurrent/ordered", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
-			return iterpipe.MapConcurrent(ctx, src, identity, iterpipe.WithWorkers(2))
-		}},
-		{"MapConcurrent/unordered", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
-			return iterpipe.MapConcurrent(ctx, src, identity, iterpipe.WithWorkers(1), iterpipe.WithOrdered(false))
-		}},
-		{"Batch/size", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
-			return firsts(iterpipe.Batch(ctx, src, 1, 0))
-		}},
-		{"Batch/timeout", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[int, error] {
-			return firsts(iterpipe.Batch(ctx, src, 1000, 100*time.Millisecond))
-		}},
-	} {
+	for _, s := range stages {
 		t.Run(s.name, func(t *testing.T) {
 			bubble(t, func(t *testing.T) { test(t, s.apply) })
 		})
@@ -206,8 +208,8 @@ func TestStageBreakWithBlockedSource(t *testing.T) {
 	})
 }
 
-// A source that ignores its context cannot hold up the error, and holds up the
-// end of the loop only for a limited time. When it yields again, it is stopped.
+// A source that ignores its context cannot hold up the error. But the loop doesn't
+// end before the source has yielded again, because it might as well be cleaning up.
 func TestStageSourceIgnoresContext(t *testing.T) {
 	forEachStage(t, func(t *testing.T, apply stage) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -222,11 +224,87 @@ func TestStageSourceIgnoresContext(t *testing.T) {
 		start := time.Now()
 		got := record(apply(ctx, src))
 		expect(t, "last pair", got[len(got)-1], event[int]{2 * time.Second, 0, context.DeadlineExceeded})
-		expect(t, "end of the loop", time.Since(start), 3*time.Second)
-		time.Sleep(time.Until(start.Add(11 * time.Second)))
-		synctest.Wait()
+		expect(t, "end of the loop", time.Since(start), 10*time.Second)
 		expect(t, "result of the late yield", more, false)
 	})
+}
+
+// The source may be a stage that ends while the stage after it is full. The pairs
+// that this one holds are not lost, and the last pair has to wait for its turn.
+func TestStageKeepsPairsWhenSourceEnds(t *testing.T) {
+	sources := []struct {
+		name string
+		seq  func(ctx context.Context) iter.Seq2[int, error]
+		last error
+	}{
+		{"its own context is done", func(ctx context.Context) iter.Seq2[int, error] {
+			ctx, cancel := context.WithCancel(ctx)
+			fetch := func(_ context.Context, page int) ([]int, int, error) {
+				if page == 6 {
+					time.AfterFunc(500*time.Millisecond, cancel)
+				}
+				return []int{page - 1}, page + 1, nil
+			}
+			return iterpipe.Paginate(ctx, 1, fetch)
+		}, context.Canceled},
+		{"it recovers from a panic", func(ctx context.Context) iter.Seq2[int, error] {
+			fn := func(_ context.Context, n int) (int, error) {
+				if n == 6 {
+					time.Sleep(500 * time.Millisecond)
+					panicInFunction()
+				}
+				return n, nil
+			}
+			return func(yield func(int, error) bool) {
+				defer func() { yield(0, recover().(error)) }()
+				iterpipe.MapConcurrent(ctx, ints(100), fn, iterpipe.WithWorkers(1), iterpipe.WithBuffer(0))(yield)
+			}
+		}, errPanic},
+	}
+	one := func(_ context.Context, n int) ([]int, error) { return []int{n}, nil }
+	for _, tc := range []struct {
+		name  string
+		apply func(context.Context, iter.Seq2[int, error]) iter.Seq2[[]int, error]
+	}{
+		{"MapConcurrent/ordered", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[[]int, error] {
+			return iterpipe.MapConcurrent(ctx, src, one, iterpipe.WithWorkers(2))
+		}},
+		{"MapConcurrent/unordered", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[[]int, error] {
+			return iterpipe.MapConcurrent(ctx, src, one, iterpipe.WithWorkers(1), iterpipe.WithOrdered(false))
+		}},
+		{"Batch/single items", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[[]int, error] {
+			return iterpipe.Batch(ctx, src, 1, 0)
+		}},
+		{"Batch/size", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[[]int, error] {
+			return iterpipe.Batch(ctx, src, 3, 0)
+		}},
+		{"Batch/timeout", func(ctx context.Context, src iter.Seq2[int, error]) iter.Seq2[[]int, error] {
+			return iterpipe.Batch(ctx, src, 3, 100*time.Millisecond)
+		}},
+	} {
+		for _, src := range sources {
+			t.Run(tc.name+"/"+src.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var items []int
+					var errs []error
+					for batch, err := range tc.apply(t.Context(), src.seq(t.Context())) {
+						if len(errs) > 0 {
+							t.Errorf("got %v and error %v after the error", batch, err)
+						}
+						if err != nil {
+							errs = append(errs, err)
+						}
+						items = append(items, batch...)
+						time.Sleep(time.Second) // so the stage is full most of the time
+					}
+					expect(t, "items", items, []int{0, 1, 2, 3, 4, 5})
+					if len(errs) != 1 || !errors.Is(errs[0], src.last) {
+						t.Errorf("got errors %v, want only %q", errs, src.last)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestStageConsumerPanics(t *testing.T) {
@@ -343,7 +421,8 @@ func TestStageAbandonedSourcePanics(t *testing.T) {
 }
 
 // TestStress runs random pipelines on the real scheduler and leaves them at
-// random points, to give the race detector something to look at.
+// random points, to give the race detector something to look at. At that time, many
+// calls are waiting for nothing but the end of the loop.
 func TestStress(t *testing.T) {
 	rounds := 3000
 	if testing.Short() {
@@ -361,12 +440,16 @@ func TestStress(t *testing.T) {
 			buffer  = rnd.IntN(8)
 			size    = 1 + rnd.IntN(8)
 			timeout = time.Duration(rnd.IntN(3)) * 20 * time.Microsecond
+			hangAt  = leaveAt + size + rnd.IntN(10) // enough for the consumer to get there
 		)
 		ctx, cancel := context.WithCancel(t.Context())
 		var calls atomic.Int64
-		fn := func(_ context.Context, n int) (int, error) {
+		fn := func(ctx context.Context, n int) (int, error) {
 			calls.Add(1)
 			defer calls.Add(-1)
+			if n >= hangAt {
+				<-ctx.Done()
+			}
 			for range n % 7 {
 				runtime.Gosched()
 			}
