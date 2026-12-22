@@ -1,0 +1,228 @@
+package iterpipe_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/atoz03/iterpipe"
+)
+
+var errAPI = errors.New("service unavailable")
+
+// api serves pages of numbers. The keys are the cursors.
+type api struct {
+	pages   map[string]page
+	fetched []string // the cursors of all calls
+}
+
+type page struct {
+	items []int
+	next  string
+	err   error
+}
+
+func (a *api) fetch(_ context.Context, cursor string) ([]int, string, error) {
+	a.fetched = append(a.fetched, cursor)
+	p := a.pages[cursor]
+	return p.items, p.next, p.err
+}
+
+func TestPaginate(t *testing.T) {
+	threePages := map[string]page{
+		"":  {items: []int{1, 2}, next: "b"},
+		"b": {items: []int{3}, next: "c"},
+		"c": {items: []int{4, 5}},
+	}
+	for _, tc := range []struct {
+		name    string
+		pages   map[string]page
+		start   string
+		items   []int
+		err     error
+		fetched []string
+	}{
+		{
+			name:    "all pages",
+			pages:   threePages,
+			items:   []int{1, 2, 3, 4, 5},
+			fetched: []string{"", "b", "c"},
+		},
+		{
+			name:    "from a saved cursor",
+			pages:   threePages,
+			start:   "b",
+			items:   []int{3, 4, 5},
+			fetched: []string{"b", "c"},
+		},
+		{
+			name:    "empty pages",
+			pages:   map[string]page{"": {next: "b"}, "b": {next: "c"}, "c": {items: []int{1}, next: "d"}},
+			items:   []int{1},
+			fetched: []string{"", "b", "c", "d"},
+		},
+		{
+			name:    "no items",
+			fetched: []string{""},
+		},
+		{
+			name: "failure",
+			pages: map[string]page{
+				"":  {items: []int{1, 2}, next: "b"},
+				"b": {items: []int{3}, next: "c", err: errAPI},
+			},
+			items:   []int{1, 2},
+			err:     errAPI,
+			fetched: []string{"", "b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &api{pages: tc.pages}
+			var items []int
+			var errs []error
+			for item, err := range iterpipe.Paginate(t.Context(), tc.start, a.fetch) {
+				if err != nil {
+					errs = append(errs, err)
+					continue // the sequence has to end by itself
+				}
+				items = append(items, item)
+			}
+			var wantErrs []error
+			if tc.err != nil {
+				wantErrs = []error{tc.err}
+			}
+			expect(t, "items", items, tc.items)
+			expect(t, "errors", errs, wantErrs)
+			expect(t, "cursors", a.fetched, tc.fetched)
+		})
+	}
+}
+
+func TestPaginatePageNumbers(t *testing.T) {
+	const lastPage = 3
+	fetch := func(_ context.Context, page int) ([]string, int, error) {
+		next := page + 1
+		if page == lastPage {
+			next = 0
+		}
+		return []string{fmt.Sprint("item of page ", page)}, next, nil
+	}
+	got, err := iterpipe.Collect(iterpipe.Paginate(t.Context(), 1, fetch))
+	expect(t, "items", got, []string{"item of page 1", "item of page 2", "item of page 3"})
+	expect(t, "error", err, nil)
+}
+
+// Some SDKs use pointers for page tokens, with nil at both ends.
+func TestPaginatePointerCursor(t *testing.T) {
+	second := "second"
+	fetch := func(_ context.Context, token *string) ([]int, *string, error) {
+		if token == nil {
+			return []int{1}, &second, nil
+		}
+		return []int{2}, nil, nil
+	}
+	got, err := iterpipe.Collect(iterpipe.Paginate(t.Context(), nil, fetch))
+	expect(t, "items", got, []int{1, 2})
+	expect(t, "error", err, nil)
+}
+
+func TestPaginateRunsAgain(t *testing.T) {
+	a := &api{pages: map[string]page{"": {items: []int{1}, next: "b"}, "b": {items: []int{2}}}}
+	seq := iterpipe.Paginate(t.Context(), "", a.fetch)
+	expect(t, "calls before the loop", len(a.fetched), 0)
+	for range 2 {
+		got, err := iterpipe.Collect(seq)
+		expect(t, "items", got, []int{1, 2})
+		expect(t, "error", err, nil)
+	}
+	expect(t, "cursors", a.fetched, []string{"", "b", "", "b"})
+}
+
+// A page is only fetched when the consumer asks for its first item.
+func TestPaginateBreak(t *testing.T) {
+	for leaveAt := 1; leaveAt <= 2; leaveAt++ {
+		a := &api{pages: map[string]page{"": {items: []int{1, 2}, next: "b"}}}
+		for item := range iterpipe.Paginate(t.Context(), "", a.fetch) {
+			if item == leaveAt {
+				break
+			}
+		}
+		expect(t, "cursors", a.fetched, []string{""})
+	}
+}
+
+func TestPaginateCanceledInLoop(t *testing.T) {
+	pages := map[string]page{"": {items: []int{1, 2}, next: "b"}, "b": {items: []int{3, 4}}}
+	for _, tc := range []struct {
+		cancelAt int // 0 means before the loop
+		items    []int
+		errs     []error
+		fetched  []string
+	}{
+		{0, nil, []error{context.Canceled}, nil},
+		{1, []int{1}, []error{context.Canceled}, []string{""}},
+		{2, []int{1, 2}, []error{context.Canceled}, []string{""}},
+		{3, []int{1, 2, 3}, []error{context.Canceled}, []string{"", "b"}},
+		// Nothing is missing here, so there is nothing to report.
+		{4, []int{1, 2, 3, 4}, nil, []string{"", "b"}},
+	} {
+		t.Run(fmt.Sprint("at item ", tc.cancelAt), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelAt == 0 {
+				cancel()
+			}
+			a := &api{pages: pages}
+			var items []int
+			var errs []error
+			for item, err := range iterpipe.Paginate(ctx, "", a.fetch) {
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				items = append(items, item)
+				if item == tc.cancelAt {
+					cancel()
+				}
+			}
+			expect(t, "items", items, tc.items)
+			expect(t, "errors", errs, tc.errs)
+			expect(t, "cursors", a.fetched, tc.fetched)
+		})
+	}
+}
+
+func TestPaginateInterruptedFetch(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		// fetch waits for ctx to be done and returns the error that fail makes.
+		run := func(ctx context.Context, fail func() error) []event[int] {
+			fetch := func(ctx context.Context, _ string) ([]int, string, error) {
+				<-ctx.Done()
+				return nil, "", fail()
+			}
+			return record(iterpipe.Paginate(ctx, "", fetch))
+		}
+
+		// An error that shows the reason already is left alone.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		wrapped := fmt.Errorf("GET /users: %w", context.DeadlineExceeded)
+		expect(t, "pairs", run(ctx, func() error { return wrapped }), []event[int]{{time.Second, 0, wrapped}})
+
+		// Any other error is supplemented.
+		shutdown := errors.New("shutdown")
+		ctx, cancel = context.WithTimeoutCause(t.Context(), time.Second, shutdown)
+		defer cancel()
+		got := run(ctx, func() error { return errAPI })
+		if len(got) != 1 {
+			t.Fatalf("got %v, want one error", got)
+		}
+		for _, want := range []error{context.DeadlineExceeded, shutdown, errAPI} {
+			if !errors.Is(got[0].err, want) {
+				t.Errorf("error %q doesn't match %q", got[0].err, want)
+			}
+		}
+	})
+}

@@ -1,0 +1,192 @@
+# iterpipe
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/atoz03/iterpipe.svg)](https://pkg.go.dev/github.com/atoz03/iterpipe)
+[![CI](https://github.com/atoz03/iterpipe/actions/workflows/ci.yml/badge.svg)](https://github.com/atoz03/iterpipe/actions/workflows/ci.yml)
+
+Pipeline stages for server-side I/O in Go, built on `iter.Seq2[T, error]`: read paginated APIs, map items concurrently, and batch them by size and time.
+
+```go
+ids := iterpipe.Paginate(ctx, "", listUserIDs)
+users := iterpipe.MapConcurrent(ctx, ids, getUser, iterpipe.WithWorkers(8))
+for batch, err := range iterpipe.Batch(ctx, users, 100, time.Second) {
+	// ...
+}
+```
+
+It has no dependencies outside the standard library. The API may still change before v1.
+
+## Motivation
+
+`iter.Seq2[T, error]` is a good type for a stream of items that can fail along the way. It works with a plain `for ... range`, and the consumer can stop at any time. But the standard library has no stages for the jobs that come up whenever a service moves data:
+
+- **Pagination** mixes the handling of cursors with the handling of items.
+- **Concurrent mapping** needs a worker pool, a bounded buffer, and a way to put the results back in order.
+- **Batching by size and time** needs a timer that goes off while the code is waiting for the next item, which a simple loop cannot do.
+
+These are easy to write for the good case. The trouble starts when the consumer leaves the loop early, when the context is canceled, or when a function panics. Then goroutines leak, or a stream that was cut short looks like a complete one. iterpipe takes care of these cases, and its tests cover them.
+
+It is made for work that waits: requests, queries, files. `MapConcurrent` costs a few microseconds per item, so it doesn't pay off for small computations.
+
+## Installation
+
+```sh
+go get github.com/atoz03/iterpipe
+```
+
+iterpipe requires Go 1.25 or later.
+
+## Quick start
+
+This program reads user IDs from a paginated API, loads the users with up to 8 requests at a time, and stores them in batches of 2. A batch that is not full after a second is stored as it is.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/atoz03/iterpipe"
+)
+
+type User struct {
+	ID   int
+	Name string
+}
+
+// These three functions stand for calls to an API and a database.
+
+func listUserIDs(ctx context.Context, cursor string) (ids []int, next string, err error) {
+	if cursor == "" {
+		return []int{1, 2, 3}, "page-2", nil
+	}
+	return []int{4, 5}, "", nil // no next cursor: this is the last page
+}
+
+func getUser(ctx context.Context, id int) (User, error) {
+	return User{ID: id, Name: fmt.Sprintf("user-%d", id)}, nil
+}
+
+func storeUsers(ctx context.Context, users []User) error {
+	fmt.Println("store", users)
+	return nil
+}
+
+func syncUsers(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ids := iterpipe.Paginate(ctx, "", listUserIDs)
+	users := iterpipe.MapConcurrent(ctx, ids, getUser, iterpipe.WithWorkers(8))
+	for batch, err := range iterpipe.Batch(ctx, users, 2, time.Second) {
+		if err != nil {
+			return err
+		}
+		if err := storeUsers(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func main() {
+	if err := syncUsers(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+It prints:
+
+```
+store [{1 user-1} {2 user-2}]
+store [{3 user-3} {4 user-4}]
+store [{5 user-5}]
+```
+
+## API overview
+
+The [reference](https://pkg.go.dev/github.com/atoz03/iterpipe) has the details and an example for each function.
+
+| Function | What it does |
+|---|---|
+| `FromSeq(seq)` | Turns an `iter.Seq[T]`, such as `slices.Values(s)`, into an `iter.Seq2[T, error]`. |
+| `Paginate(ctx, start, fetch)` | Yields the items of a paginated API. `fetch` gets a cursor and returns the items and the next cursor. A zero next cursor (`""`, `0`, `nil`) marks the last page. |
+| `MapConcurrent(ctx, seq, fn, opts...)` | Calls `fn` for several items at a time. |
+| `Batch(ctx, seq, size, timeout)` | Groups items into slices. A batch is delivered when it has `size` items, or `timeout` after its first item. A timeout of `0` means no time limit. |
+| `TapError(seq, fn)` | Calls `fn` for every error, for example to log it, and changes nothing. |
+| `TakeUntilError(seq)` | Ends the sequence after the first error, which is the last pair. |
+| `Collect(seq)` | Returns the items as a slice. Stops at the first error and returns it with the items before it. |
+
+`MapConcurrent` has three options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `WithWorkers(n)` | `runtime.GOMAXPROCS(0)` | How many calls of `fn` may run at a time. For I/O, choose what the other end can take. |
+| `WithOrdered(bool)` | `true` | Whether results come in the order of the source, or each as soon as it is available. |
+| `WithBuffer(n)` | number of workers | How many pairs the stage may hold in addition to one per worker. |
+
+Invalid arguments don't cause a panic. The sequence then yields a single error that matches `ErrInvalidArgument`.
+
+### Errors
+
+Errors are elements of the sequence. `MapConcurrent` and `Batch` pass them on and continue, so one bad item doesn't cost the others. What happens next is up to the consumer.
+
+Stop at the first error, and cancel the requests that are still running:
+
+```go
+users, err := iterpipe.Collect(iterpipe.MapConcurrent(ctx, ids, getUser))
+```
+
+Log every error, but go on if only one user is missing:
+
+```go
+users := iterpipe.MapConcurrent(ctx, ids, getUser)
+users = iterpipe.TapError(users, func(err error) { slog.Warn("load user", "err", err) })
+for user, err := range users {
+	if errors.Is(err, ErrNotFound) {
+		continue
+	}
+	if err != nil {
+		return err
+	}
+	// ...
+}
+```
+
+Skip only errors that you know to concern a single item, as in this example. Any other error may be the end of a sequence that was cut short: `Paginate` ends after an error, and so does every stage when its context is done.
+
+## Concurrency guarantees
+
+**A sequence without an error is complete.** When the context is done, `Paginate`, `MapConcurrent` and `Batch` yield no more items. If anything is missing, the last pair is an error that matches both `ctx.Err()` and `context.Cause(ctx)`.
+
+**No goroutine outlives the loop.** This holds for every way out: the last pair, `break`, `return`, a panic, or a canceled context. The stage cancels the context of the `fn` calls in progress, stops the source, and waits for both.
+
+There is one exception. A source can only be stopped when it yields, so a source that is blocked cannot be interrupted from outside. Waiting for it could turn a `break` into a hang. The stage therefore gives it one second, and then leaves it to end on its own. If a source can block, let it watch the context of the pipeline, and `defer cancel()` as in the quick start. Then it ends as soon as you return.
+
+**Memory is bounded.** `MapConcurrent` never holds more pairs than workers and buffer together. `Batch` never reads more than one batch ahead. A slow consumer slows down the source.
+
+**Panics reach the consumer.** A panic in the source or in `fn` is raised again in the goroutine that runs the loop. A `recover` there works, as in an HTTP handler, and one bad item doesn't bring down the server. The value is an error with the original stack trace. Only a source that was left behind, as described above, has no loop anymore. If it panics, the program crashes.
+
+In return, the stages expect this from your code:
+
+- `fn` is safe for concurrent use.
+- `fn`, `fetch` and sources return when their context is done.
+- The source of `MapConcurrent` and `Batch` runs in its own goroutine. Don't share variables between it and the body of the loop without synchronization.
+- `fn` returns plain data. Results that are still in the buffer when the loop ends early are dropped, so nothing would close them.
+
+## Development
+
+```sh
+go vet ./...
+go test -race ./...
+go test -run='^$' -bench=. -benchmem ./...
+```
+
+The tests use [`testing/synctest`](https://pkg.go.dev/testing/synctest). Timeouts and the order of events are checked exactly, on a fake clock, and a goroutine that is left behind fails the test.
+
+## License
+
+[MIT](LICENSE)
