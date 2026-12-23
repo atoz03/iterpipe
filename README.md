@@ -218,7 +218,7 @@ This also applies to
 - a step of your own between two stages, such as a filter. The stages before it only find out through it, and are left behind together with it.
 - a source that passes its `yield` on to a stage, as in `iterpipe.Paginate(ctx, start, fetch)(yield)`. That stage is told, and the loop waits for it without a time limit. But it returns as it does after its last pair, so the source doesn't find out by that. What it does next counts toward its second.
 
-What is left behind goes on until it yields or its context is done. Until then it may overlap with the code after the loop, and if it panics, the program crashes. A `cancel` in the loop rules this out:
+What is left behind goes on until it returns, including any cleanup it runs after its next yield or after its context is done. Until then it may overlap with the code after the loop, and if it panics, the program crashes. A `cancel` in the loop rules this out:
 
 ```go
 ctx, cancel := context.WithCancel(ctx)

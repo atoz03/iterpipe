@@ -58,6 +58,9 @@ func (r *registry) remove(n int) {
 func (r *registry) get(n int) *group {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if n < 0 || n >= len(r.groups) {
+		return nil
+	}
 	return r.groups[n]
 }
 
@@ -80,19 +83,20 @@ func (r *registry) current() *group {
 		stack = make([]uintptr, 2*len(stack))
 		n = runtime.Callers(1, stack)
 	}
+	frames := runtime.CallersFrames(stack[:n])
 	number := 0
-	for _, pc := range stack[:n] { // from the last call to the first
-		f := runtime.FuncForPC(pc - 1)
-		if f == nil {
-			continue
-		}
-		switch f.Entry() {
+	for { // from the last call to the first
+		frame, more := frames.Next()
+		switch frame.Entry {
 		case entryOfBit0:
 			number = 2 * number
 		case entryOfBit1:
 			number = 2*number + 1
 		case entryOfSpell:
 			return r.get(number)
+		}
+		if !more {
+			break
 		}
 	}
 	return nil
