@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -10,12 +11,20 @@ permissions:
 
 jobs:
   test:
-    name: Test (Go ${{ matrix.go }})
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        go: ['1.25', 'stable'] # the oldest supported version and the latest
+        include:
+          - os: ubuntu-latest
+            go: '1.25'
+          - os: ubuntu-latest
+            go: 'stable'
+          - os: macos-latest
+            go: 'stable'
+          - os: windows-latest
+            go: 'stable'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -24,5 +33,32 @@ jobs:
           cache: false # the module has no dependencies
       - name: Vet
         run: go vet ./...
-      - name: Test
-        run: go test -race ./...
+      - name: Test (race)
+        run: go test -race -cover ./...
+      - name: Test (race, cpu=1)
+        run: go test -race -cpu=1 ./...
+      - name: Benchmark smoke
+        if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
+        run: go test -run='^$' -bench=. -benchtime=1x ./...
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: latest
