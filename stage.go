@@ -382,7 +382,7 @@ func relay[T any](g *group, c *call, yield func(T, error) bool) func(T, error) b
 		// Whoever calls yield again after it has returned false makes a mistake,
 		// and yield panics. But if only a call further in has seen the false, the
 		// ones around it cannot know. They get the same answer.
-		if !(over && g.excuses(c)) && yield(v, err) {
+		if (!over || !g.excuses(c)) && yield(v, err) {
 			return true
 		}
 		over = true
@@ -496,7 +496,7 @@ func contextError(ctx context.Context) error {
 // reports false when the iteration has to end, even if ch is ready, and ahead of a
 // pair also when a stage in the source has failed.
 func send[T any](g *group, ch chan<- T, v T, ahead bool) bool {
-	for !g.done() && !(ahead && g.failures.Load() > 0) {
+	for !g.done() && (!ahead || g.failures.Load() == 0) {
 		select {
 		case ch <- v:
 			return true
