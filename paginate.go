@@ -25,11 +25,11 @@ import (
 // described in the package documentation. A page that fetch returns after that is
 // dropped, because fetch may have been interrupted without saying so.
 //
-// The context of fetch is ctx, or derived from it if the items go to another
-// stage. In that case it is also canceled when the loop over that stage ends, and
-// at the end of the sequence. fetch has to return when its context is done. The
-// items should be plain data: they must not depend on that context, or on memory
-// that fetch uses again for the next page.
+// The context of fetch is ctx, or derived from it if the items go directly to
+// another stage. In that case it is also canceled when the loop over that stage
+// ends, and at the end of the sequence. fetch has to return when its context is
+// done. The items should be plain data: they must not depend on that context, or
+// on memory that fetch uses again for the next page.
 func Paginate[T any, C comparable](
 	ctx context.Context,
 	start C,
@@ -51,31 +51,38 @@ func Paginate[T any, C comparable](
 			var cancel context.CancelFunc
 			fetchCtx, cancel = context.WithCancel(ctx)
 			defer cancel()
-			defer g.link(&upstream{end: cancel})()
+			defer g.enter(&call{end: cancel})()
+		}
+		// over reports whether the iteration has to end. If ctx is not the reason,
+		// it is the consumer, and there is nothing to report.
+		//
+		// Always look at both contexts, and at fetchCtx first. The end of ctx may
+		// take a moment to get to fetchCtx. The other way round, ctx could end
+		// between the two, and that would pass for the end of the loop.
+		over := func() (bool, error) {
+			ended := fetchCtx.Err() != nil
+			err := contextError(ctx)
+			return ended || err != nil, err
 		}
 		cursor := start
 		for {
-			// Look at fetchCtx first. If that is done, and ctx is not, then the
-			// consumer has ended the iteration, and there is nothing to report. The
-			// other way round, ctx could end between the two.
-			if fetchCtx.Err() != nil {
-				if err := contextError(ctx); err != nil {
+			if ended, err := over(); ended {
+				if err != nil {
 					yield(none, err)
 				}
 				return
 			}
 			items, next, err := fetch(fetchCtx, cursor)
-			if fetchCtx.Err() != nil {
-				ctxErr := contextError(ctx)
-				if ctxErr == nil {
-					return
-				}
+			if ended, ctxErr := over(); ended {
 				// A fetch that ctx has interrupted may return any error. It may
 				// also return an empty page without an error, which must not pass
 				// for the last one. Make sure that the reason can be recognized.
-				if err == nil {
+				switch {
+				case ctxErr == nil:
+					return
+				case err == nil:
 					err = ctxErr
-				} else if !errors.Is(err, ctxErr) {
+				case !errors.Is(err, ctxErr):
 					err = fmt.Errorf("%w: %w", ctxErr, err)
 				}
 			}

@@ -146,9 +146,9 @@ type task[In, Out any] struct {
 }
 
 // ready waits for room for the next task.
-func (m *mapper[In, Out]) ready() bool {
+func (m *mapper[In, Out]) ready(ahead bool) bool {
 	if !m.reserved {
-		m.reserved = send(m.group, m.room, struct{}{})
+		m.reserved = send(m.group, m.room, struct{}{}, ahead)
 	}
 	return m.reserved
 }

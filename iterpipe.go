@@ -69,12 +69,27 @@
 // the goroutine that runs the loop. Its value is then an error that contains the
 // original stack trace and, if the original value was an error, wraps it.
 //
+// On its way, the panic passes through the stages after it. It doesn't wait until
+// they have room for another pair, even if there are functions from outside this
+// package in between. But such a function can put it off:
+//
+//   - A function that yields several pairs for each one that it takes only gets
+//     back to the failed stage when there is room for the rest of them.
+//   - A function that runs the failed stage in another goroutine, as [iter.Pull2]
+//     does, only notices the panic when it asks for the next pair, and for that
+//     there has to be room, too.
+//
+// If the stage after such a function is full, and its calls don't return before
+// their context is done, the panic has to wait for that. So use a context with a
+// deadline there.
+//
 // # Sources of your own
 //
 // Any sequence can be the source of a stage. For the promises above, it has to
 // stick to these rules:
 //
-//   - It returns when yield reports false.
+//   - It returns when yield reports false. If yield is called by another function
+//     of yours, such as a closure around it, that has to let the source know.
 //   - Wherever it may block, it watches the context that the stages after it use,
 //     and returns when that is done. A source that ignores the context holds up
 //     the end of the loop like a function does.
@@ -94,12 +109,22 @@
 // Leaving the loop doesn't end the context by itself. The stages of this package
 // tell each other when they directly follow one another, and [Paginate] cancels
 // the context of the fetch in progress. But a sequence of your own only finds out
-// when it yields the next time. If it is busy or blocked, and the context is not
-// done, the stage after it waits for one second and then leaves it behind.
+// when it yields the next time. Until then it has one second in total, be it busy
+// or blocked, unless the context is done. After that, the stage leaves it behind.
 // Waiting longer could be a deadlock: the source may need the very cancel that is
-// deferred until after the loop. This also applies to a step of your own between
-// two stages, such as a filter. The stages before it only find out through it, and
-// are left behind together with it.
+// deferred until after the loop.
+//
+// This also applies to a step of your own between two stages, such as a filter.
+// The stages before it only find out through it, and are left behind together with
+// it.
+//
+// And it applies to a sequence that passes its yield on to a stage, as in
+//
+//	Paginate(ctx, start, fetch)(yield)
+//
+// That stage is told, and the loop waits for it without a time limit. But it
+// returns as it does after its last pair, so the sequence doesn't find out by that.
+// What it does next counts toward its second.
 //
 // What is left behind goes on until it yields or its context is done. Until then
 // it may overlap with the code after the loop, and if it panics, the program
@@ -139,6 +164,7 @@ var ErrInvalidArgument = errors.New("iterpipe: invalid argument")
 func invalid[T any](format string, args ...any) iter.Seq2[T, error] {
 	err := fmt.Errorf("%w: %s", ErrInvalidArgument, fmt.Sprintf(format, args...))
 	return func(yield func(T, error) bool) {
+		defer consumerOf(yield).enter(new(call))()
 		var none T
 		yield(none, err)
 	}
@@ -156,6 +182,11 @@ func FromSeq[T any](seq iter.Seq[T]) iter.Seq2[T, error] {
 		return invalid[T]("FromSeq: nil source")
 	}
 	return func(yield func(T, error) bool) {
+		g := consumerOf(yield)
+		defer g.enter(new(call))()
+		if g.done() {
+			return
+		}
 		for v := range seq {
 			if !yield(v, nil) {
 				return
@@ -178,7 +209,9 @@ func TapError[T any](seq iter.Seq2[T, error], fn func(err error)) iter.Seq2[T, e
 		return invalid[T]("TapError: nil function")
 	}
 	return func(yield func(T, error) bool) {
-		for v, err := range attach(consumerOf(yield), seq) {
+		g, c := consumerOf(yield), new(call)
+		defer g.enter(c)()
+		for v, err := range attach(g, c, seq) {
 			if err != nil {
 				fn(err)
 			}
@@ -200,7 +233,9 @@ func TakeUntilError[T any](seq iter.Seq2[T, error]) iter.Seq2[T, error] {
 		return invalid[T]("TakeUntilError: nil source")
 	}
 	return func(yield func(T, error) bool) {
-		for v, err := range attach(consumerOf(yield), seq) {
+		g, c := consumerOf(yield), new(call)
+		defer g.enter(c)()
+		for v, err := range attach(g, c, seq) {
 			if !yield(v, err) || err != nil {
 				return
 			}

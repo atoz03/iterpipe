@@ -94,7 +94,7 @@ func (b *batcher[T]) fill(seq iter.Seq2[T, error]) {
 		}
 	})
 	b.complete()
-	b.handOver()
+	b.handOver(false)
 }
 
 // complete ends the current batch, unless it is empty.
@@ -104,10 +104,11 @@ func (b *batcher[T]) complete() {
 	}
 }
 
-// handOver waits until the consumer has taken all that is pending.
-func (b *batcher[T]) handOver() bool {
+// handOver waits until the consumer has taken all that is pending. Then there is
+// room for the next item.
+func (b *batcher[T]) handOver(ahead bool) bool {
 	for len(b.pending) > 0 {
-		if !send(b.group, b.out, b.pending[0]) {
+		if !send(b.group, b.out, b.pending[0], ahead) {
 			return false
 		}
 		b.pending = slices.Delete(b.pending, 0, 1)

@@ -260,6 +260,27 @@ func TestStageKeepsPairsWhenSourceEnds(t *testing.T) {
 				iterpipe.MapConcurrent(ctx, ints(100), fn, iterpipe.WithWorkers(1), iterpipe.WithBuffer(0))(yield)
 			}
 		}, errPanic},
+		{"it recovers from a panic in the middle of a step", func(ctx context.Context) iter.Seq2[int, error] {
+			fn := func(_ context.Context, n int) (int, error) {
+				if n == 6 {
+					time.Sleep(500 * time.Millisecond)
+					panicInFunction()
+				}
+				return n, nil
+			}
+			return func(yield func(int, error) bool) {
+				defer func() { yield(0, recover().(error)) }()
+				// This one yields two pairs at a time.
+				for n, err := range iterpipe.MapConcurrent(ctx, ints(100), fn, iterpipe.WithWorkers(1), iterpipe.WithBuffer(0)) {
+					if n%2 == 0 {
+						continue
+					}
+					if !yield(n-1, err) || !yield(n, err) {
+						return
+					}
+				}
+			}
+		}, errPanic},
 	}
 	one := func(_ context.Context, n int) ([]int, error) { return []int{n}, nil }
 	for _, tc := range []struct {
@@ -304,6 +325,42 @@ func TestStageKeepsPairsWhenSourceEnds(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// A stage doesn't ask its source for more pairs than it has room for. This also
+// goes for a source that has recovered from the failure of a stage before.
+func TestStageKeepsLimitAfterFailureInSource(t *testing.T) {
+	for _, s := range stages {
+		t.Run(s.name, func(t *testing.T) {
+			var asked [2]int
+			for i, fails := range []bool{false, true} {
+				bubble(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					fn := func(context.Context, int) (int, error) {
+						time.Sleep(time.Second)
+						panic(errPanic) // several times at once
+					}
+					src := func(yield func(int, error) bool) {
+						if fails {
+							value := catch(func() { iterpipe.MapConcurrent(ctx, ints(3), fn, iterpipe.WithWorkers(3))(yield) })
+							if value == nil {
+								t.Error("the stage in the source didn't panic")
+							}
+						}
+						for n := 0; yield(n, nil); n++ {
+							asked[i]++
+						}
+					}
+					for range s.apply(ctx, src) {
+						time.Sleep(time.Second) // enough for the stage to become full
+						break
+					}
+				})
+			}
+			expect(t, "pairs after a failure", asked[1], asked[0])
+		})
 	}
 }
 

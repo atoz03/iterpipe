@@ -170,6 +170,8 @@ There is one exception: a source of your own that is busy or blocked when you le
 
 **Panics reach the consumer.** A panic in the source or in `fn` is raised again in the goroutine that runs the loop. A `recover` there works, as in an HTTP handler, and one bad item doesn't bring down the server. The value is an error with the original stack trace.
 
+A panic doesn't wait until the stages after it have room for another pair, even if there are functions of your own in between, such as a filter. But two kinds of functions can put it off: one that yields several pairs for each one it takes, because it first needs room for the rest of them, and one that runs the failed stage in another goroutine, as `iter.Pull2` does. If the stage after that is full, and its calls don't return before their context is done, the panic has to wait for that. So use a context with a deadline there.
+
 In return, the stages expect this from your code:
 
 - `fn` is safe for concurrent use.
@@ -181,7 +183,7 @@ In return, the stages expect this from your code:
 
 Any `iter.Seq2[T, error]` can be the source of a stage if it sticks to three rules:
 
-1. **It returns when `yield` reports `false`.**
+1. **It returns when `yield` reports `false`.** If `yield` is called by another function of yours, such as a closure around it, that has to let the source know.
 2. **It returns when the context is done, even if it is blocked.** That is the context that the stages after it use. The loop waits for the source without a time limit, so a source that ignores the context holds up the end of the loop.
 3. **Its items stay valid after `yield` has returned.** The stages read ahead: they queue and collect items while the source already works on the next ones. A source that reuses its memory has to yield copies.
 
@@ -209,7 +211,12 @@ func lines(ctx context.Context, conn net.Conn) iter.Seq2[[]byte, error] {
 
 If nothing can interrupt a call, make it in a goroutine of your own, and wait for its result or for `ctx.Done()`. That goroutine is then yours to look after.
 
-**Cancel the context before you leave the loop.** A `break` or `return` doesn't end the context. The stages of iterpipe tell each other when the loop ends, but a source of your own only finds out when it yields the next time. If it is busy or blocked, and the context is not done, the stage after it waits for one second and then leaves it behind. Waiting longer could be a deadlock, because the source may need the very `cancel` that is deferred until after the loop. This also applies to a step of your own between two stages, such as a filter. The stages before it only find out through it, and are left behind together with it.
+**Cancel the context before you leave the loop.** A `break` or `return` doesn't end the context. The stages of iterpipe tell each other when the loop ends, but a source of your own only finds out when it yields the next time. Until then it has one second in total, be it busy or blocked, unless the context is done. After that, the stage leaves it behind. Waiting longer could be a deadlock, because the source may need the very `cancel` that is deferred until after the loop.
+
+This also applies to
+
+- a step of your own between two stages, such as a filter. The stages before it only find out through it, and are left behind together with it.
+- a source that passes its `yield` on to a stage, as in `iterpipe.Paginate(ctx, start, fetch)(yield)`. That stage is told, and the loop waits for it without a time limit. But it returns as it does after its last pair, so the source doesn't find out by that. What it does next counts toward its second.
 
 What is left behind goes on until it yields or its context is done. Until then it may overlap with the code after the loop, and if it panics, the program crashes. A `cancel` in the loop rules this out:
 

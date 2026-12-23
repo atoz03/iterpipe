@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"iter"
 	"runtime"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -233,16 +235,16 @@ func TestLoopReceivesLatePanic(t *testing.T) {
 	})
 }
 
-// A stage may fail while the stage after it is full, and waits for calls that don't
-// return before their context is done. The failure has to get past it. This must
-// also work if the stage has an error to deliver at that time, because it has a
-// context of its own.
+// A stage may fail while the stage after it is full, and waits for calls that
+// don't return before their context is done. The failure has to get past it,
+// whatever is between the two. This must also work if the stage has an error to
+// deliver at that time, because it has a context of its own.
 func TestLoopReceivesFailureBeforeFullStage(t *testing.T) {
 	type lastStage = func(ctx context.Context, src iter.Seq2[int, error], fn mapFunc, mode iterpipe.MapOption) iter.Seq2[int, error]
-	test := func(t *testing.T, last lastStage, mode iterpipe.MapOption, fail func(), canceled bool) {
+	test := func(t *testing.T, last lastStage, mode iterpipe.MapOption, inSource bool, fail func(), canceled bool) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		failing := func(_ context.Context, n int) (int, error) {
+		failAt := func(n int) {
 			if n == 15 { // more than the stages after it can hold
 				time.Sleep(time.Second)
 				if canceled {
@@ -250,6 +252,21 @@ func TestLoopReceivesFailureBeforeFullStage(t *testing.T) {
 				}
 				time.Sleep(time.Second)
 				fail()
+			}
+		}
+		src := func(yield func(int, error) bool) {
+			for n := range 100 {
+				if inSource {
+					failAt(n)
+				}
+				if !yield(n, nil) {
+					return
+				}
+			}
+		}
+		fn := func(_ context.Context, n int) (int, error) {
+			if !inSource {
+				failAt(n)
 			}
 			return n, nil
 		}
@@ -260,7 +277,7 @@ func TestLoopReceivesFailureBeforeFullStage(t *testing.T) {
 			time.Sleep(cleanup)
 			return n, ctx.Err()
 		}
-		first := iterpipe.MapConcurrent(ctx, ints(100), failing, iterpipe.WithWorkers(1), iterpipe.WithBuffer(20))
+		first := iterpipe.MapConcurrent(ctx, src, fn, iterpipe.WithWorkers(1), iterpipe.WithBuffer(20))
 		start := time.Now()
 		got := outcome(func() {
 			for v, err := range last(t.Context(), first, hanging, mode) {
@@ -273,40 +290,209 @@ func TestLoopReceivesFailureBeforeFullStage(t *testing.T) {
 			t.Errorf("the loop ended with %v, want the failure of the first stage", got)
 		}
 	}
+	// after returns a last stage with some steps before it.
+	after := func(steps ...func(iter.Seq2[int, error]) iter.Seq2[int, error]) lastStage {
+		return func(ctx context.Context, src iter.Seq2[int, error], fn mapFunc, mode iterpipe.MapOption) iter.Seq2[int, error] {
+			for _, step := range steps {
+				src = step(src)
+			}
+			return iterpipe.MapConcurrent(ctx, src, fn, mode, iterpipe.WithWorkers(3))
+		}
+	}
+	tapError := func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return iterpipe.TapError(src, func(error) {})
+	}
+	batch := func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return firsts(iterpipe.Batch(context.Background(), src, 1, 0))
+	}
+	even := func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			for n, err := range src {
+				if n%2 == 0 && !yield(n, err) {
+					return
+				}
+			}
+		}
+	}
+	// deep uses src far down in the stack.
+	deep := func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			var dive func(depth int)
+			dive = func(depth int) {
+				if depth == 0 {
+					forward(src)(yield)
+					return
+				}
+				dive(depth - 1)
+			}
+			dive(1000)
+		}
+	}
 	for _, last := range []struct {
 		name  string
 		apply lastStage
 	}{
-		{"MapConcurrent", func(ctx context.Context, src iter.Seq2[int, error], fn mapFunc, mode iterpipe.MapOption) iter.Seq2[int, error] {
-			return iterpipe.MapConcurrent(ctx, src, fn, mode, iterpipe.WithWorkers(3))
-		}},
+		{"MapConcurrent", after()},
 		{"Batch+MapConcurrent", func(ctx context.Context, src iter.Seq2[int, error], fn mapFunc, mode iterpipe.MapOption) iter.Seq2[int, error] {
 			ofBatch := func(ctx context.Context, b []int) (int, error) { return fn(ctx, b[0]) }
 			return iterpipe.MapConcurrent(ctx, iterpipe.Batch(ctx, src, 1, 0), ofBatch, mode, iterpipe.WithWorkers(3))
 		}},
-		{"TapError+TakeUntilError+MapConcurrent", func(ctx context.Context, src iter.Seq2[int, error], fn mapFunc, mode iterpipe.MapOption) iter.Seq2[int, error] {
-			src = iterpipe.TakeUntilError(iterpipe.TapError(src, func(error) {}))
-			return iterpipe.MapConcurrent(ctx, src, fn, mode, iterpipe.WithWorkers(3))
-		}},
+		{"TapError+TakeUntilError+MapConcurrent", after(tapError, iterpipe.TakeUntilError[int])},
+		{"function+MapConcurrent", after(forward)},
+		{"filter+MapConcurrent", after(even)},
+		{"function+TapError+function+MapConcurrent", after(forward, tapError, forward)},
+		{"function+Batch+function+MapConcurrent", after(forward, batch, forward)},
+		{"function deep in the stack+MapConcurrent", after(deep)},
 	} {
 		for _, failure := range []struct {
-			name string
-			fail func()
+			name     string
+			inSource bool
+			fail     func()
 		}{
-			{"panic", func() { panic(errPanic) }},
-			{"Goexit", runtime.Goexit},
+			{"panic", false, func() { panic(errPanic) }},
+			{"Goexit", false, runtime.Goexit},
+			{"panic in the source", true, func() { panic(errPanic) }},
+			{"Goexit in the source", true, runtime.Goexit},
 		} {
 			for _, ordered := range []bool{true, false} {
 				for _, canceled := range []bool{false, true} {
 					name := fmt.Sprintf("%s/%s/ordered=%t/canceled=%t", last.name, failure.name, ordered, canceled)
 					t.Run(name, func(t *testing.T) {
 						synctest.Test(t, func(t *testing.T) {
-							test(t, last.apply, iterpipe.WithOrdered(ordered), failure.fail, canceled)
+							test(t, last.apply, iterpipe.WithOrdered(ordered), failure.inSource, failure.fail, canceled)
 						})
 					})
 				}
 			}
 		}
+	}
+}
+
+// The failure of a stage only concerns the loop that it belongs to. Others that
+// run at the same time go on, and don't read further ahead than they should.
+func TestFailureStaysInItsLoop(t *testing.T) {
+	const (
+		loops    = 100
+		rounds   = 3
+		deadline = time.Hour
+	)
+	synctest.Test(t, func(t *testing.T) {
+		var wg sync.WaitGroup
+		for i := range loops {
+			wg.Go(func() {
+				for round := range rounds {
+					ctx, cancel := context.WithTimeout(t.Context(), deadline)
+					failure := fmt.Errorf("loop %d, round %d", i, round)
+					fn := func(_ context.Context, n int) (int, error) {
+						if n == 15 && i%2 == 0 {
+							time.Sleep(time.Duration(1+i) * time.Second)
+							panic(failure)
+						}
+						return n, nil
+					}
+					yielded := 0
+					count := func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+						return func(yield func(int, error) bool) {
+							src(func(n int, err error) bool {
+								yielded++
+								return yield(n, err)
+							})
+						}
+					}
+					hanging := func(ctx context.Context, n int) (int, error) {
+						<-ctx.Done()
+						return n, ctx.Err()
+					}
+					first := iterpipe.MapConcurrent(ctx, ints(100), fn, iterpipe.WithWorkers(1), iterpipe.WithBuffer(20))
+					start := time.Now()
+					var last error
+					value := catch(func() {
+						_, last = iterpipe.Collect(iterpipe.MapConcurrent(ctx, count(first), hanging,
+							iterpipe.WithWorkers(2), iterpipe.WithBuffer(3)))
+					})
+					if i%2 == 0 {
+						if err, _ := value.(error); !errors.Is(err, failure) {
+							t.Errorf("%v: got panic %v, want its own", failure, value)
+						}
+						expect(t, "duration", time.Since(start), time.Duration(1+i)*time.Second)
+					} else {
+						expect(t, "panic", value, nil)
+						expect(t, "error", last, context.DeadlineExceeded)
+						expect(t, "duration", time.Since(start), deadline)
+					}
+					expect(t, "pairs that the last stage has asked for", yielded, 5)
+					cancel()
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+// A step from outside the package may put the failure off, as documented: if it
+// needs room for several pairs before it gets back to the stage that has failed,
+// or if it has that stage run in another goroutine. The failure still gets through
+// when the context is done.
+func TestLoopReceivesFailureLate(t *testing.T) {
+	for _, step := range []struct {
+		name  string
+		apply func(iter.Seq2[int, error]) iter.Seq2[int, error]
+	}{
+		{"several pairs for each one", func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+			return func(yield func(int, error) bool) {
+				for n, err := range src {
+					for range 5 {
+						if !yield(n, err) {
+							return
+						}
+					}
+				}
+			}
+		}},
+		{"another goroutine", func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+			return func(yield func(int, error) bool) {
+				next, stop := iter.Pull2(src)
+				defer stop()
+				for {
+					n, err, ok := next()
+					if !ok || !yield(n, err) {
+						return
+					}
+				}
+			}
+		}},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				fn := func(_ context.Context, n int) (int, error) {
+					if n == 15 {
+						time.Sleep(time.Second)
+						panicInFunction()
+					}
+					return n, nil
+				}
+				var calls work
+				hanging := func(ctx context.Context, n int) (int, error) {
+					defer calls.begin()()
+					<-ctx.Done()
+					time.Sleep(cleanup)
+					return n, ctx.Err()
+				}
+				first := iterpipe.MapConcurrent(ctx, ints(100), fn, iterpipe.WithWorkers(1), iterpipe.WithBuffer(20))
+				start := time.Now()
+				value := catch(func() {
+					for range iterpipe.MapConcurrent(ctx, step.apply(first), hanging, iterpipe.WithWorkers(3)) {
+					}
+				})
+				calls.expectEnded(t, "calls of the last stage")
+				expect(t, "duration", time.Since(start), time.Minute+cleanup)
+				if err, _ := value.(error); !errors.Is(err, errPanic) {
+					t.Errorf("got panic %v, want %q", value, errPanic)
+				}
+			})
+		})
 	}
 }
 
@@ -401,7 +587,9 @@ func inEachStage(t *testing.T, test func(t *testing.T, apply stage)) {
 }
 
 // Once a source from outside the package has been told to end, the loop has to
-// wait for it, no matter how it has been told.
+// wait for it, no matter how it has been told. The same goes for a stage that the
+// source has called. All other time that a source takes is limited, but here it
+// stays within that limit.
 func TestLoopWaitsForSource(t *testing.T) {
 	type loop func(t *testing.T, ctx context.Context, cancel func(), apply stage, end func())
 	for _, tc := range []struct {
@@ -466,12 +654,13 @@ func TestLoopWaitsForSource(t *testing.T) {
 				break
 			}
 		}, cleanup},
-		{"by the stage that it wraps", func(t *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
+		{"during the call of a stage", func(t *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
 			var calls work
 			fn := func(ctx context.Context, n int) (int, error) {
 				defer calls.begin()()
 				if n > 0 {
 					<-ctx.Done()
+					time.Sleep(cleanup)
 				}
 				return n, ctx.Err()
 			}
@@ -479,24 +668,26 @@ func TestLoopWaitsForSource(t *testing.T) {
 				defer end()
 				iterpipe.MapConcurrent(ctx, ints(10), fn)(yield)
 				calls.expectEnded(t, "calls of fn")
-				time.Sleep(cleanup)
+				time.Sleep(500 * time.Millisecond)
 			}
 			for range apply(ctx, src) {
 				synctest.Wait()
 				break
 			}
-		}, cleanup},
-		{"by a stage that it starts too late", func(t *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
-			src := func(yield func(int, error) bool) {
-				defer end()
-				yield(0, nil)
-				time.Sleep(500 * time.Millisecond)
-				hanging := func(ctx context.Context, _ int) (int, error) {
-					t.Error("fn was called after the break")
+		}, cleanup + 500*time.Millisecond},
+		{"by yield, after the call of a stage", func(_ *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
+			fetch := func(ctx context.Context, page int) ([]int, int, error) {
+				if page > 1 {
 					<-ctx.Done()
-					return 0, ctx.Err()
 				}
-				iterpipe.MapConcurrent(ctx, ints(10), hanging)(yield)
+				return []int{page}, page + 1, ctx.Err()
+			}
+			src := func(yield func(int, error) bool) {
+				defer end()
+				iterpipe.Paginate(ctx, 1, fetch)(yield)
+				time.Sleep(500 * time.Millisecond)
+				for yield(0, nil) {
+				}
 				time.Sleep(cleanup)
 			}
 			for range apply(ctx, src) {
@@ -504,19 +695,48 @@ func TestLoopWaitsForSource(t *testing.T) {
 				break
 			}
 		}, 500*time.Millisecond + cleanup},
-		{"by a TapError that it starts too late", func(t *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
+		// The stage in the source gets the false, and returns without a word. So the
+		// source yields once more, gets it as well, and knows.
+		{"by yield, after a stage has got its answer", func(_ *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
+			endless := func(yield func(int, error) bool) {
+				for yield(0, nil) {
+				}
+			}
+			src := func(yield func(int, error) bool) {
+				defer end()
+				iterpipe.TapError(endless, func(error) {})(yield)
+				time.Sleep(500 * time.Millisecond)
+				for yield(0, nil) {
+				}
+				time.Sleep(cleanup)
+			}
+			for range apply(ctx, src) {
+				synctest.Wait()
+				break
+			}
+		}, 500*time.Millisecond + cleanup},
+		{"with calls of stages that come too late", func(t *testing.T, ctx context.Context, _ func(), apply stage, end func()) {
+			fetch := func(context.Context, int) ([]int, int, error) {
+				t.Error("fetch was called after the break")
+				return nil, 0, nil
+			}
+			values := func(func(int) bool) { t.Error("the source of FromSeq was used after the break") }
 			src := func(yield func(int, error) bool) {
 				defer end()
 				yield(0, nil)
 				time.Sleep(500 * time.Millisecond)
+				iterpipe.Paginate(ctx, 1, fetch)(yield)
+				iterpipe.MapConcurrent(ctx, untouched(t), identity)(yield)
 				iterpipe.TapError(untouched(t), func(error) {})(yield)
-				time.Sleep(cleanup)
+				iterpipe.TakeUntilError(untouched(t))(yield)
+				iterpipe.FromSeq(values)(yield)
+				time.Sleep(400 * time.Millisecond)
 			}
 			for range apply(ctx, src) {
 				synctest.Wait()
 				break
 			}
-		}, 500*time.Millisecond + cleanup},
+		}, 900 * time.Millisecond},
 		{"with a stage before it", func(t *testing.T, ctx context.Context, cancel func(), apply stage, end func()) {
 			var calls work
 			fn := func(ctx context.Context, n int) (int, error) {
@@ -559,6 +779,332 @@ func TestLoopWaitsForSource(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A source may pass its yield on to a stage. When the loop ends, that stage is
+// told, and the loop waits for it. But once it has returned, the source is on its
+// own. It hasn't been told anything, and may wait for a cancel that is deferred
+// until after the loop. To wait for the source as well would then be a deadlock.
+func TestLoopLeavesSourceAfterItsStage(t *testing.T) {
+	// These need cleanup after they have been told: fetch by its context, and the
+	// other two by yield.
+	fetch := func(ctx context.Context, page int) ([]int, int, error) {
+		if page > 1 {
+			<-ctx.Done()
+			time.Sleep(cleanup)
+		}
+		return []int{page}, page + 1, ctx.Err()
+	}
+	endless := func(yield func(int, error) bool) {
+		for yield(0, nil) {
+		}
+		time.Sleep(cleanup)
+	}
+	endlessValues := func(yield func(int) bool) {
+		for yield(0) {
+		}
+		time.Sleep(cleanup)
+	}
+	ignore := func(error) {}
+	for _, called := range []struct {
+		name string
+		seq  func(ctx context.Context) iter.Seq2[int, error]
+	}{
+		{"Paginate", func(ctx context.Context) iter.Seq2[int, error] {
+			return iterpipe.Paginate(ctx, 1, fetch)
+		}},
+		{"MapConcurrent of Paginate", func(ctx context.Context) iter.Seq2[int, error] {
+			return iterpipe.MapConcurrent(ctx, iterpipe.Paginate(ctx, 1, fetch), identity)
+		}},
+		{"TapError of Paginate", func(ctx context.Context) iter.Seq2[int, error] {
+			return iterpipe.TapError(iterpipe.Paginate(ctx, 1, fetch), ignore)
+		}},
+		{"TakeUntilError of Paginate", func(ctx context.Context) iter.Seq2[int, error] {
+			return iterpipe.TakeUntilError(iterpipe.Paginate(ctx, 1, fetch))
+		}},
+		{"MapConcurrent", func(ctx context.Context) iter.Seq2[int, error] {
+			return iterpipe.MapConcurrent(ctx, endless, identity)
+		}},
+		{"TapError", func(context.Context) iter.Seq2[int, error] {
+			return iterpipe.TapError(endless, ignore)
+		}},
+		{"TakeUntilError", func(context.Context) iter.Seq2[int, error] {
+			return iterpipe.TakeUntilError(endless)
+		}},
+		{"FromSeq", func(context.Context) iter.Seq2[int, error] {
+			return iterpipe.FromSeq(endlessValues)
+		}},
+	} {
+		t.Run(called.name, func(t *testing.T) {
+			inEachStage(t, func(t *testing.T, apply stage) {
+				var source work
+				var left time.Time
+				consumer := func() {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					src := func(yield func(int, error) bool) {
+						defer source.begin()()
+						called.seq(ctx)(yield)
+						<-ctx.Done()
+					}
+					for range apply(ctx, src) {
+						synctest.Wait()
+						left = time.Now()
+						break
+					}
+				}
+				consumer()
+				expect(t, "time to leave the loop", time.Since(left), cleanup+time.Second)
+				synctest.Wait()
+				source.expectEnded(t, "source")
+			})
+		})
+	}
+}
+
+// A source that hasn't been told gets one second in total. That doesn't begin anew
+// with every stage that it calls. The time in which the running code has been told
+// doesn't count.
+func TestLoopLeavesSourceAfterOneSecondInTotal(t *testing.T) {
+	const interval = 300 * time.Millisecond
+	fetch := func(ctx context.Context, page int) ([]int, int, error) {
+		if page > 1 {
+			<-ctx.Done()
+			time.Sleep(cleanup)
+		}
+		return []int{page}, page + 1, ctx.Err()
+	}
+	for _, tc := range []struct {
+		name string
+		src  func(ctx context.Context, yield func(int, error) bool)
+		took time.Duration
+	}{
+		{"calls a stage again and again", func(ctx context.Context, yield func(int, error) bool) {
+			for ctx.Err() == nil {
+				iterpipe.Paginate(ctx, 1, fetch)(yield)
+				time.Sleep(interval)
+			}
+		}, cleanup + time.Second},
+		{"is busy inside of a stage, and blocked after it", func(ctx context.Context, yield func(int, error) bool) {
+			busy := func(yield func(int, error) bool) {
+				for yield(0, nil) {
+					time.Sleep(interval)
+				}
+				time.Sleep(cleanup)
+			}
+			iterpipe.TakeUntilError(busy)(yield)
+			<-ctx.Done()
+		}, cleanup + time.Second},
+		// Here the fetch has been told, but not the source that it calls.
+		{"is called by a stage", func(ctx context.Context, yield func(int, error) bool) {
+			blocked := func(yield func(int, error) bool) {
+				yield(0, nil)
+				<-ctx.Done()
+			}
+			fetch := func(fetchCtx context.Context, _ int) ([]int, int, error) {
+				iterpipe.TapError(blocked, func(error) {})(yield)
+				return nil, 0, fetchCtx.Err()
+			}
+			iterpipe.Paginate(ctx, 1, fetch)(yield)
+		}, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inEachStage(t, func(t *testing.T, apply stage) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var source work
+				src := func(yield func(int, error) bool) {
+					defer source.begin()()
+					tc.src(ctx, yield)
+				}
+				var left time.Time
+				for range apply(ctx, src) {
+					// Before the break, the source has to be in the middle of an interval,
+					// or blocked.
+					synctest.Wait()
+					left = time.Now()
+					break
+				}
+				expect(t, "time to leave the loop", time.Since(left), tc.took)
+				expect(t, "sources that have ended", source.ended.Load(), 0)
+				cancel()
+				time.Sleep(interval)
+				synctest.Wait()
+				source.expectEnded(t, "source")
+			})
+		})
+	}
+}
+
+// A source may also call stages without a pause, so that it is nearly always in the
+// middle of one. This takes real time, because a fake clock would stand still.
+func TestLoopLeavesSpinningSource(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	onePage := func(context.Context, int) ([]int, int, error) { return []int{0}, 0, nil }
+	called := []iter.Seq2[int, error]{
+		iterpipe.Paginate(ctx, 1, onePage),
+		iterpipe.MapConcurrent(ctx, ints(1), identity),
+		iterpipe.TapError(ints(1), func(error) {}),
+		iterpipe.TakeUntilError(ints(1)),
+		iterpipe.FromSeq(slices.Values([]int{0})),
+	}
+	ended := make(chan struct{})
+	src := func(yield func(int, error) bool) {
+		defer close(ended)
+		for ctx.Err() == nil {
+			for _, seq := range called {
+				seq(yield)
+			}
+		}
+	}
+	var left time.Time
+	for range iterpipe.MapConcurrent(ctx, src, identity) {
+		left = time.Now()
+		break
+	}
+	// The upper limit is generous, for the sake of slow machines.
+	if d := time.Since(left); d < time.Second || d > 3*time.Second {
+		t.Errorf("it took %v to leave the loop, want 1s", d)
+	}
+	cancel()
+	<-ended
+}
+
+// While the loop waits for the calls of fn, a source that has used up its second
+// may find out after all. From then on, the loop waits for it, too.
+func TestMapConcurrentWaitsForSourceAfterCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fn := func(ctx context.Context, n int) (int, error) {
+			if n > 0 {
+				<-ctx.Done()
+				time.Sleep(cleanup)
+			}
+			return n, ctx.Err()
+		}
+		var source work
+		src := func(yield func(int, error) bool) {
+			defer source.begin()()
+			yield(0, nil)
+			yield(1, nil)
+			time.Sleep(cleanup - time.Second)
+			yield(2, nil)
+			time.Sleep(cleanup)
+		}
+		start := time.Now()
+		for range iterpipe.MapConcurrent(t.Context(), src, fn) {
+			synctest.Wait()
+			break
+		}
+		source.expectEnded(t, "source")
+		expect(t, "duration", time.Since(start), 2*cleanup-time.Second)
+	})
+}
+
+// The fetch of a Paginate may pass the yield that the Paginate has got on to
+// another stage. When that one has returned, the Paginate is still in progress, and
+// must not be forgotten. It has to learn of the end of the loop like any other.
+func TestLoopInterruptsFetchAroundStage(t *testing.T) {
+	// around yields the pairs of inner in the middle of a fetch, which then waits
+	// for its context.
+	around := func(ctx context.Context, calls *work, inner iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			fetch := func(ctx context.Context, _ int) ([]int, int, error) {
+				defer calls.begin()()
+				inner(yield)
+				<-ctx.Done()
+				time.Sleep(cleanup)
+				return nil, 0, ctx.Err()
+			}
+			iterpipe.Paginate(ctx, 1, fetch)(yield)
+		}
+	}
+	// overlapping does the same, but the inner stage has begun before the outer one.
+	// It runs in a coroutine, and stops in the middle of its own fetch until the outer
+	// one is in progress.
+	overlapping := func(ctx context.Context, calls *work) iter.Seq2[int, error] {
+		return func(yield func(int, error) bool) {
+			resume, stop := iter.Pull(func(pause func(struct{}) bool) {
+				iterpipe.Paginate(ctx, 1, func(context.Context, int) ([]int, int, error) {
+					pause(struct{}{})
+					return []int{7}, 0, nil
+				})(yield)
+			})
+			defer stop()
+			resume()
+			around(ctx, calls, func(func(int, error) bool) { resume() })(yield)
+		}
+	}
+	onePage := func(context.Context, int) ([]int, int, error) { return []int{7}, 0, nil }
+	manyPages := func(_ context.Context, page int) ([]int, int, error) { return []int{7}, page + 1, nil }
+	failure := func(context.Context, int) ([]int, int, error) { return nil, 0, errAPI }
+
+	for _, tc := range []struct {
+		name string
+		run  func(ctx context.Context, cancel func(), apply stage, calls *work) error
+		want error
+	}{
+		{"break", func(ctx context.Context, _ func(), apply stage, calls *work) error {
+			for _, err := range apply(ctx, around(ctx, calls, iterpipe.Paginate(ctx, 1, onePage))) {
+				synctest.Wait()
+				return err
+			}
+			return nil
+		}, nil},
+		{"break, overlapping stages", func(ctx context.Context, _ func(), apply stage, calls *work) error {
+			for _, err := range apply(ctx, overlapping(ctx, calls)) {
+				synctest.Wait()
+				return err
+			}
+			return nil
+		}, nil},
+		{"cancel", func(ctx context.Context, cancel func(), apply stage, calls *work) error {
+			return drain(apply(ctx, around(ctx, calls, iterpipe.Paginate(ctx, 1, onePage))), cancel)
+		}, context.Canceled},
+		// Here the inner stage is the one that gets to know from yield that it is
+		// over. The outer one doesn't, and still has an error to report.
+		{"cancel while the inner stage yields", func(ctx context.Context, cancel func(), apply stage, calls *work) error {
+			return drain(apply(ctx, around(ctx, calls, iterpipe.Paginate(ctx, 1, manyPages))), cancel)
+		}, context.Canceled},
+		{"TakeUntilError", func(ctx context.Context, _ func(), apply stage, calls *work) error {
+			return drain(apply(ctx, iterpipe.TakeUntilError(around(ctx, calls, iterpipe.Paginate(ctx, 1, failure)))), nil)
+		}, errAPI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inEachStage(t, func(t *testing.T, apply stage) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var calls work
+				start := time.Now()
+				err := tc.run(ctx, cancel, apply, &calls)
+				calls.expectEnded(t, "calls of the outer fetch")
+				expect(t, "error", err, tc.want)
+				// Batch/timeout delivers the first item after 100ms.
+				if d := time.Since(start); d < cleanup || d > cleanup+100*time.Millisecond {
+					t.Errorf("the loop took %v, want %v", d, cleanup)
+				}
+			})
+		})
+	}
+}
+
+// drain ranges over seq until that ends by itself, and returns all errors. If first
+// is not nil, drain calls it at the first pair.
+func drain(seq iter.Seq2[int, error], first func()) error {
+	var errs []error
+	for _, err := range seq {
+		if first != nil {
+			synctest.Wait()
+			first()
+			first = nil
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
 }
 
 // A stage that has failed needs time to clean up as well. The loop has to wait for
@@ -635,7 +1181,10 @@ func TestLoopLeavesFilterBehind(t *testing.T) {
 // If fn panics while the source is blocked, nobody can cancel the context of the
 // source, because the loop is not over yet. The panic must get through anyway.
 func TestMapConcurrentFunctionPanicsWhileSourceBlocks(t *testing.T) {
-	fn := func(context.Context, int) (int, error) { panic(errPanic) }
+	fn := func(context.Context, int) (int, error) {
+		synctest.Wait() // until the source is blocked
+		panic(errPanic)
+	}
 	inEachMode := func(t *testing.T, test func(t *testing.T, mode iterpipe.MapOption)) {
 		for _, ordered := range []bool{true, false} {
 			t.Run(fmt.Sprintf("ordered=%t", ordered), func(t *testing.T) {
@@ -690,14 +1239,43 @@ func TestLoopReportsSourceThatIgnoresYield(t *testing.T) {
 				yield(0, nil)
 			}
 		}
-		value := catch(func() {
+		expectMisuse(t, func() {
 			for range apply(t.Context(), src) {
 				break
 			}
 		})
-		err, _ := value.(error)
-		if runtimeErr := runtime.Error(nil); !errors.As(err, &runtimeErr) {
-			t.Errorf("got panic %v, want the one of the runtime for a range function that continues", value)
-		}
 	})
+}
+
+// A source that calls yield after it has returned is broken as well. This has to
+// come to light even if the source has passed yield on to a stage, and hasn't seen
+// the false itself.
+func TestLoopReportsYieldAfterReturn(t *testing.T) {
+	inEachStage(t, func(t *testing.T, apply stage) {
+		var saved func(int, error) bool
+		endless := func(yield func(int, error) bool) {
+			for yield(0, nil) {
+			}
+		}
+		src := func(yield func(int, error) bool) {
+			saved = yield
+			iterpipe.TapError(endless, func(error) {})(yield)
+		}
+		for range apply(t.Context(), src) {
+			synctest.Wait()
+			break
+		}
+		expectMisuse(t, func() { saved(0, nil) })
+	})
+}
+
+// expectMisuse fails the test if f doesn't panic like a range statement whose
+// function continues after the end of the loop.
+func expectMisuse(t *testing.T, f func()) {
+	t.Helper()
+	value := catch(f)
+	err, _ := value.(error)
+	if runtimeErr := runtime.Error(nil); !errors.As(err, &runtimeErr) {
+		t.Errorf("got panic %v, want the one of the runtime for a range function that continues", value)
+	}
 }

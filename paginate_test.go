@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -288,24 +289,41 @@ func (f *fuse) Err() error {
 	return err
 }
 
+// foreign is a context that doesn't show where it comes from, like one with its
+// own idea of Value. A context derived from it is not canceled together with it,
+// but a moment later, by a goroutine.
+type foreign struct{ context.Context }
+
+func (foreign) Value(any) any { return nil }
+
 // There must not be a moment at which a cancel passes for the end of the pages. A
 // stage with another context could not tell the difference.
 func TestPaginateCanceledAtAnyMoment(t *testing.T) {
 	pages := map[string]page{"": {items: []int{1, 2}, next: "b"}, "b": {next: "c"}, "c": {items: []int{3, 4}}}
+	plain := func(ctx context.Context) context.Context { return ctx }
+	stage := func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+		return iterpipe.MapConcurrent(t.Context(), src, identity)
+	}
 	for _, tc := range []struct {
 		name  string
+		wrap  func(context.Context) context.Context
 		apply func(iter.Seq2[int, error]) iter.Seq2[int, error]
 	}{
-		{"loop", func(src iter.Seq2[int, error]) iter.Seq2[int, error] { return src }},
-		{"stage", func(src iter.Seq2[int, error]) iter.Seq2[int, error] {
-			return iterpipe.MapConcurrent(t.Context(), src, identity)
-		}},
+		{"loop", plain, func(src iter.Seq2[int, error]) iter.Seq2[int, error] { return src }},
+		{"stage", plain, stage},
+		{"stage, foreign context", func(ctx context.Context) context.Context { return foreign{ctx} }, stage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for n, done := 1, false; !done; n++ {
 				ctx := newFuse(t.Context(), n)
 				a := &api{pages: pages}
-				items, err := iterpipe.Collect(tc.apply(iterpipe.Paginate(ctx, "", a.fetch)))
+				fetch := func(fetchCtx context.Context, cursor string) ([]int, string, error) {
+					if ctx.Context.Err() != nil {
+						return nil, "", nil // interrupted, and hides it
+					}
+					return a.fetch(fetchCtx, cursor)
+				}
+				items, err := iterpipe.Collect(tc.apply(iterpipe.Paginate(tc.wrap(ctx), "", fetch)))
 				switch {
 				case err == nil:
 					expect(t, fmt.Sprintf("items without an error, canceled after look %d", n), items, []int{1, 2, 3, 4})
@@ -316,5 +334,65 @@ func TestPaginateCanceledAtAnyMoment(t *testing.T) {
 				ctx.cancel()
 			}
 		})
+	}
+}
+
+// When fetch returns because ctx is done, the context that it has got may still be
+// a moment behind. Paginate must not rely on that one. If the next stage has a
+// context of its own, nobody else notices that pages are missing.
+func TestPaginateCanceledBeforeContextOfFetch(t *testing.T) {
+	// With a single thread, the goroutine that would cancel the context of fetch
+	// doesn't run before fetch has returned.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	for _, tc := range []struct {
+		name string
+		page page // what the interrupted fetch returns
+	}{
+		{"empty last page", page{}},
+		{"last page", page{items: []int{2, 3}}},
+		{"empty page", page{next: "c"}},
+		{"page", page{items: []int{2, 3}, next: "c"}},
+		{"error", page{err: errAPI}},
+	} {
+		for _, stage := range stages {
+			t.Run(tc.name+"/"+stage.name, func(t *testing.T) {
+				behind := 0 // number of rounds in which the context of fetch was
+				for round := 0; round < 100 && !t.Failed(); round++ {
+					ctx, cancel := context.WithCancel(context.Background())
+					a := &api{pages: map[string]page{"": {items: []int{1}, next: "b"}, "b": tc.page}}
+					fetch := func(fetchCtx context.Context, cursor string) ([]int, string, error) {
+						if cursor == "b" {
+							cancel()
+							if fetchCtx.Err() == nil {
+								behind++
+							}
+						}
+						return a.fetch(fetchCtx, cursor)
+					}
+					var items []int
+					var errs []error
+					for item, err := range stage.apply(t.Context(), iterpipe.Paginate(foreign{ctx}, "", fetch)) {
+						if err != nil {
+							errs = append(errs, err)
+							continue
+						}
+						items = append(items, item)
+					}
+					expect(t, "items", items, []int{1})
+					expect(t, "cursors", a.fetched, []string{"", "b"})
+					if len(errs) != 1 {
+						t.Fatalf("got errors %v, want one", errs)
+					}
+					for _, want := range []error{context.Canceled, tc.page.err} {
+						if want != nil && !errors.Is(errs[0], want) {
+							t.Errorf("got error %v, want one that matches %q", errs[0], want)
+						}
+					}
+				}
+				if behind == 0 {
+					t.Error("the context of fetch was never behind, so this has tested nothing")
+				}
+			})
+		}
 	}
 }

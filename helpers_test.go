@@ -126,6 +126,15 @@ func untouched(t *testing.T) iter.Seq2[int, error] {
 
 func identity(_ context.Context, n int) (int, error) { return n, nil }
 
+// forward yields the pairs of src, but passes them through a function of its own.
+// That is all it takes for the stages before and after it not to recognize each
+// other.
+func forward(src iter.Seq2[int, error]) iter.Seq2[int, error] {
+	return func(yield func(int, error) bool) {
+		src(func(n int, err error) bool { return yield(n, err) })
+	}
+}
+
 // firsts reduces batches to their first item.
 func firsts(batches iter.Seq2[[]int, error]) iter.Seq2[int, error] {
 	return func(yield func(int, error) bool) {
